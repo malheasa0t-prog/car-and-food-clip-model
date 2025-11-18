@@ -1,0 +1,308 @@
+# ==========================================================
+# 🔍 CLIP Training - Multi-Character Training & Search
+# ==========================================================
+
+# -----------------------------
+# 1️⃣ Install Requirements
+# -----------------------------
+print("🔧 Installing requirements...")
+
+!pip install -q git+https://github.com/openai/CLIP.git
+!pip install -q ftfy regex tqdm
+!pip install -q torchvision
+
+print("✅ Done installing!")
+
+# -----------------------------
+# 2️⃣ Load CLIP Model
+# -----------------------------
+import torch
+import clip
+from PIL import Image
+import os
+import numpy as np
+import torchvision.transforms as T
+from collections import defaultdict
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+print("⏳ Loading CLIP model...")
+model, preprocess = clip.load("ViT-B/32", device=device)
+print("✅ CLIP loaded on", device)
+
+# -----------------------------
+# 3️⃣ Augmentation Setup
+# -----------------------------
+augmentation_transform = T.Compose([
+    T.RandomHorizontalFlip(p=0.5),
+    T.RandomRotation(15),
+    T.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1),
+    T.RandomResizedCrop(224, scale=(0.8, 1.0)),
+    T.RandomAffine(15, translate=(0.1, 0.1), scale=(0.9, 1.1)),
+])
+
+NUM_AUGMENTATIONS = 5  # عدد نسخ الـ augmentation لكل صورة
+
+# -----------------------------
+# 4️⃣ Train Multiple Characters
+# -----------------------------
+from google.colab import files
+
+# Dictionary to store all character embeddings
+character_embeddings = {}
+OUTPUT_DIR = "trained_tokens"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+def train_character(character_name):
+    """Train a single character and return its embedding"""
+    print(f"\n{'='*50}")
+    print(f"🎭 Training character: {character_name}")
+    print(f"{'='*50}")
+    
+    print(f"📤 Upload 5-20 images for '{character_name}'")
+    uploaded = files.upload()
+    
+    # Create folder for this character
+    char_folder = f"training_photos/{character_name}"
+    os.makedirs(char_folder, exist_ok=True)
+    
+    training_images = []
+    for filename in uploaded:
+        try:
+            img = Image.open(filename).convert("RGB")
+            path = f"{char_folder}/{filename}"
+            img.save(path)
+            training_images.append(path)
+            print(f"✓ Loaded: {filename}")
+        except Exception as e:
+            print(f"✗ Error loading {filename}: {e}")
+    
+    print(f"\n📸 Total images for {character_name}: {len(training_images)}")
+    assert len(training_images) >= 5, f"❌ Upload at least 5 images for {character_name}!"
+    
+    # Create embeddings with augmentation
+    print(f"🚀 Creating embeddings for {character_name}...")
+    all_embeddings = []
+    
+    with torch.no_grad():
+        for img_path in training_images:
+            img = Image.open(img_path).convert("RGB")
+            
+            # Original image
+            img_tensor = preprocess(img).unsqueeze(0).to(device)
+            features = model.encode_image(img_tensor)
+            all_embeddings.append(features)
+            
+            # Augmented versions
+            for _ in range(NUM_AUGMENTATIONS):
+                aug_img = augmentation_transform(img)
+                aug_tensor = preprocess(aug_img).unsqueeze(0).to(device)
+                aug_features = model.encode_image(aug_tensor)
+                all_embeddings.append(aug_features)
+    
+    # Average all embeddings
+    char_embedding = torch.stack(all_embeddings).mean(dim=0)
+    char_embedding = char_embedding / char_embedding.norm(dim=-1, keepdim=True)
+    
+    print(f"✅ Created embedding from {len(all_embeddings)} variations")
+    
+    # Save embedding
+    torch.save(char_embedding, f"{OUTPUT_DIR}/{character_name}_embedding.pt")
+    print(f"💾 Saved to {OUTPUT_DIR}/{character_name}_embedding.pt")
+    
+    return char_embedding
+
+# Train multiple characters
+print("🎬 How many characters do you want to train?")
+num_characters = int(input("Enter number: "))
+
+for i in range(num_characters):
+    print(f"\n{'#'*50}")
+    character_name = input(f"Enter name for character #{i+1}: ").strip()
+    
+    if not character_name:
+        character_name = f"character_{i+1}"
+    
+    embedding = train_character(character_name)
+    character_embeddings[character_name] = embedding
+
+print(f"\n🎉 Training complete for {len(character_embeddings)} characters!")
+print(f"Trained characters: {', '.join(character_embeddings.keys())}")
+
+# -----------------------------
+# 5️⃣ Upload Image Database for Search
+# -----------------------------
+print("\n" + "="*50)
+print("📤 Now upload the IMAGE DATABASE to search through")
+print("="*50)
+uploaded_db = files.upload()
+
+image_database = []
+for filename in uploaded_db:
+    try:
+        img = Image.open(filename).convert("RGB")
+        image_database.append({"filename": filename, "image": img})
+        print(f"✓ Loaded: {filename}")
+    except Exception as e:
+        print(f"✗ Failed {filename}: {e}")
+
+print(f"\n📦 Total images in database: {len(image_database)}")
+assert len(image_database) > 0, "❌ Upload at least 1 image!"
+
+# -----------------------------
+# 6️⃣ Index Images
+# -----------------------------
+print("🔄 Indexing images...")
+image_embeddings = []
+image_filenames = []
+
+with torch.no_grad():
+    for item in image_database:
+        img_tensor = preprocess(item["image"]).unsqueeze(0).to(device)
+        features = model.encode_image(img_tensor)
+        features = features / features.norm(dim=-1, keepdim=True)
+        image_embeddings.append(features.cpu().numpy())
+        image_filenames.append(item["filename"])
+
+image_embeddings = np.vstack(image_embeddings)
+print("✅ Indexing completed!")
+
+# -----------------------------
+# 7️⃣ Search Functions
+# -----------------------------
+def search_by_character(character_name, top_k=5):
+    """Search using a trained character"""
+    if character_name not in character_embeddings:
+        print(f"❌ Character '{character_name}' not found!")
+        print(f"Available characters: {', '.join(character_embeddings.keys())}")
+        return []
+    
+    char_embedding = character_embeddings[character_name]
+    char_feat = char_embedding.cpu().numpy()
+    
+    sims = (char_feat @ image_embeddings.T)[0]
+    idxs = np.argsort(sims)[::-1][:top_k]
+    
+    results = []
+    for idx in idxs:
+        results.append({
+            "filename": image_filenames[idx],
+            "similarity": float(sims[idx] * 100),
+            "image": image_database[idx]["image"],
+            "character": character_name
+        })
+    return results
+
+def search_by_text(query, top_k=5):
+    """Search using text query"""
+    text = clip.tokenize([query]).to(device)
+    
+    with torch.no_grad():
+        text_feat = model.encode_text(text)
+        text_feat = text_feat / text_feat.norm(dim=-1, keepdim=True)
+    
+    sims = (text_feat.cpu().numpy() @ image_embeddings.T)[0]
+    idxs = np.argsort(sims)[::-1][:top_k]
+    
+    results = []
+    for idx in idxs:
+        results.append({
+            "filename": image_filenames[idx],
+            "similarity": float(sims[idx] * 100),
+            "image": image_database[idx]["image"]
+        })
+    return results
+
+def search_all_characters(top_k_per_character=3):
+    """Search for all trained characters and return results"""
+    all_results = {}
+    
+    for char_name in character_embeddings.keys():
+        results = search_by_character(char_name, top_k=top_k_per_character)
+        all_results[char_name] = results
+    
+    return all_results
+
+# -----------------------------
+# 8️⃣ Visualization Functions
+# -----------------------------
+import matplotlib.pyplot as plt
+
+def visualize_results(results, title="Search Results"):
+    """Visualize search results"""
+    if not results:
+        print("❌ No results to display!")
+        return
+    
+    n = len(results)
+    plt.figure(figsize=(3*n, 4))
+    
+    for i, r in enumerate(results):
+        plt.subplot(1, n, i+1)
+        plt.imshow(r["image"])
+        char_info = f" ({r['character']})" if 'character' in r else ""
+        plt.title(f"{r['similarity']:.1f}%{char_info}\n{r['filename']}", fontsize=9)
+        plt.axis("off")
+    
+    plt.suptitle(title, fontsize=14, y=1.02)
+    plt.tight_layout()
+    plt.show()
+
+def visualize_all_characters(all_results):
+    """Visualize results for all characters"""
+    for char_name, results in all_results.items():
+        print(f"\n{'='*50}")
+        print(f"🎭 Results for: {char_name}")
+        print(f"{'='*50}")
+        
+        for r in results:
+            print(f"  {r['filename']} — {r['similarity']:.1f}%")
+        
+        visualize_results(results, title=f"Top matches for {char_name}")
+
+# -----------------------------
+# 9️⃣ Test Search
+# -----------------------------
+print("\n" + "="*60)
+print("🔍 TESTING SEARCH")
+print("="*60)
+
+# Test each character individually
+print("\n📊 Testing individual character searches...")
+for char_name in character_embeddings.keys():
+    print(f"\n🔍 Searching for: {char_name}")
+    results = search_by_character(char_name, top_k=5)
+    
+    print("Top results:")
+    for r in results:
+        print(f"  {r['filename']} — {r['similarity']:.1f}%")
+    
+    visualize_results(results, title=f"Top 5 matches for {char_name}")
+
+# Search all characters at once
+print("\n🔍 Searching for all characters...")
+all_results = search_all_characters(top_k_per_character=3)
+visualize_all_characters(all_results)
+
+# Test text search
+print("\n🔍 Testing text search...")
+test_query = "a smiling person"
+print(f"Query: '{test_query}'")
+text_results = search_by_text(test_query, top_k=5)
+visualize_results(text_results, title=f"Text search: '{test_query}'")
+
+# -----------------------------
+# 🎯 Usage Examples
+# -----------------------------
+print("\n" + "="*60)
+print("✅ TRAINING COMPLETE!")
+print("="*60)
+print("\n📝 How to use:")
+print(f"  • Trained characters: {', '.join(character_embeddings.keys())}")
+print("\n🔍 Search functions:")
+print("  1. search_by_character('character_name', top_k=5)")
+print("  2. search_by_text('your query here', top_k=5)")
+print("  3. search_all_characters(top_k_per_character=3)")
+print("\n📊 Visualization:")
+print("  • visualize_results(results)")
+print("  • visualize_all_characters(all_results)")
+print("\n" + "="*60)
