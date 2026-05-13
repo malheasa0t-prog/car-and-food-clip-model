@@ -1,8 +1,0 @@
-config
-merges
-model.safetensors
-preprocessor_config
-special_tokens_map
-tokenizer
-tokenizer_config
-vocab
