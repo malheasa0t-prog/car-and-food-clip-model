@@ -3,5 +3,4 @@ transformers
 Pillow
 gradio
 tqdm
-matplotlib
 numpy
